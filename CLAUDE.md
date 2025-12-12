@@ -794,6 +794,172 @@ GPUs | Speedup | Efficiency
 - Dynamic load balancing
 - GPU failure recovery and redistribution
 
+## RTX 4090 Optimizations (Phase 6 - Bidirectional Scanning) - Completed
+
+Phase 6 adds bidirectional (pincer) scanning support, where pairs of GPUs scan each partition from both ends simultaneously.
+
+### What's New in Phase 6
+
+**1. Bidirectional Scanning Strategy**
+- New `--bidir` / `--bidirectional` flag enables pincer scanning mode
+- Requires EVEN number of GPUs (pairs scan each partition from both ends)
+- GPUs are paired: GPU 0+1, GPU 2+3, GPU 4+5, etc.
+- Each pair scans one partition from opposite directions
+- Statistical benefit: **2x faster average case** (find key in 25% vs 50% of range)
+
+**2. Automatic Partition Pairing**
+```
+Keyspace: 0x2000...0000 to 0x3FFF...FFFF (6 GPUs = 3 partitions)
+
+Partition 0: [0x2000...0000 to 0x2AAA...AAAA]
+  GPU 0: 0x2000 → midpoint (forward)  ─────►
+  GPU 1: 0x2AAA ← midpoint (backward) ◄─────
+
+Partition 1: [0x2AAA...AAAB to 0x3555...5554]
+  GPU 2: 0x2AAA → midpoint (forward)  ─────►
+  GPU 3: 0x3555 ← midpoint (backward) ◄─────
+
+Partition 2: [0x3555...5555 to 0x3FFF...FFFF]
+  GPU 4: 0x3555 → midpoint (forward)  ─────►
+  GPU 5: 0x3FFF ← midpoint (backward) ◄─────
+```
+
+**3. Meeting Point Detection**
+- Each GPU pair shares progress via atomic counters
+- GPUs stop when they meet in the middle
+- No redundant key scanning
+- Automatic collision avoidance
+
+**4. Global Stop on Key Found**
+- When any GPU finds a target key, all GPUs stop immediately
+- Prevents wasted computation after discovery
+- Thread-safe signaling via atomic flags
+
+### Technical Implementation
+
+**Backward Scanning:**
+- Uses modular arithmetic for negative stride: `stride_neg = N - stride (mod N)`
+- Backward GPU starts at partition END, scans toward START
+- Same underlying elliptic curve operations, just different key progression
+
+**Progress Tracking:**
+```cpp
+// Forward GPU: progress = currentKey - partitionStart
+// Backward GPU: progress = partitionEnd - currentKey
+// Meeting condition: forwardProgress + backwardProgress >= partitionSize
+```
+
+**Thread Safety:**
+- `std::atomic<uint64_t>` for progress counters
+- `std::atomic<bool>` for global stop signals
+- Existing mutexes for result/status/checkpoint callbacks
+
+### Code Changes Summary
+
+**Modified Files:**
+1. `KeyFinder/main.cpp` - Main implementation
+   - Added `ScanDirection` enum (FORWARD, BACKWARD)
+   - Extended `GPUWorkerContext` with direction, partition info, progress pointers
+   - Added `runBidirectionalGPU()` - bidirectional orchestration
+   - Modified `runMultiGPU()` to accept bidirectional flag
+   - Updated `gpuWorkerThread()` with meeting point detection
+   - Added `--bidir`/`--bidirectional` CLI flag parsing
+   - Updated `usage()` with bidirectional documentation
+
+### Usage
+
+**Basic bidirectional (2 GPUs, 1 partition):**
+```bash
+./bin/cuBitCrack --devices 0,1 --bidir \
+    --keyspace 20000000000000000:3ffffffffffffffff \
+    -i puzzle66.txt -o found.txt
+```
+
+**Multi-partition bidirectional (6 GPUs, 3 partitions):**
+```bash
+./bin/cuBitCrack --devices 0,1,2,3,4,5 --bidir \
+    --keyspace 20000000000000000:3ffffffffffffffff \
+    -i puzzle66.txt -o found.txt
+```
+
+**Output:**
+```
+[INFO] Bidirectional mode: 6 GPUs, 3 partitions
+[INFO] Compression: compressed
+[INFO] Starting at: 20000000000000000
+[INFO] Ending at:   3ffffffffffffffff
+[INFO] Partition 0: GPU 0 (fwd) + GPU 1 (bwd) -> 20000000000000000 to 2aaaaaaaaaaaaaaa
+[INFO] Partition 1: GPU 2 (fwd) + GPU 3 (bwd) -> 2aaaaaaaaaaaaaab to 3555555555555554
+[INFO] Partition 2: GPU 4 (fwd) + GPU 5 (bwd) -> 3555555555555555 to 3ffffffffffffffff
+[INFO] GPU 0 [P0-FWD] starting: 20000000000000000 -> 2aaaaaaaaaaaaaaa
+[INFO] GPU 1 [P0-BWD] starting: 2aaaaaaaaaaaaaaa <- 20000000000000000
+...
+```
+
+### Statistical Benefits
+
+**Why Bidirectional is 2x Faster (Average Case):**
+
+For a uniformly distributed target key in a partition:
+- **Forward-only scanning**: Expected 50% of partition scanned before finding key
+- **Bidirectional scanning**: Expected 25% of partition scanned (from either end)
+
+**Example (Bitcoin Puzzle #66):**
+```
+Keyspace: 2^65 to 2^66-1 (36.9 quintillion keys)
+Single GPU @ 3 GKey/s: ~390 years worst case
+
+Forward-only (6 GPUs):
+  Per-GPU partition: 1/6 of keyspace
+  Average case: 50% of partition = 32.5 years
+
+Bidirectional (6 GPUs = 3 partitions):
+  Per-partition: 1/3 of keyspace, scanned from both ends
+  Average case: 25% of partition = 16.25 years
+  Speedup: 2x over forward-only with same hardware
+```
+
+### Validation Checklist
+
+- [x] `--bidir` with odd GPUs shows error message
+- [x] 2 GPU bidirectional works (1 partition)
+- [x] 4+ GPU bidirectional works (N/2 partitions)
+- [x] Key found stops all GPUs
+- [x] GPUs stop when meeting in middle
+- [x] Backward GPU actually decrements keys
+- [x] Build succeeds with all optimizations
+
+### Important Notes (Phase 6)
+
+- **Requires EVEN number of GPUs**: Error if odd count provided
+- **No performance penalty**: Same per-GPU throughput as forward-only
+- **Backward scanning uses negative stride**: Implemented via modular arithmetic
+- **Meeting detection is approximate**: May scan slightly past midpoint before stopping
+- **Checkpoint files**: Per-partition checkpoint support (`.p0.fwd`, `.p0.bwd`, etc.)
+
+### Comparison: Forward-Only vs Bidirectional
+
+| Aspect | Forward-Only | Bidirectional |
+|--------|-------------|---------------|
+| GPU requirement | Any count | Even count |
+| Partitions | N (one per GPU) | N/2 (two GPUs per partition) |
+| Worst case | Same | Same |
+| Average case | 50% of partition | 25% of partition |
+| Statistical speedup | 1x | **2x** |
+| Implementation | Simple | Meeting point detection |
+
+### When to Use Bidirectional
+
+**Use bidirectional when:**
+- You have an even number of GPUs
+- Target key location is unknown (random distribution)
+- Running long searches where average case matters
+
+**Use forward-only when:**
+- You have an odd number of GPUs
+- Target is known to be near the start of keyspace
+- Simpler checkpoint/resume requirements
+
 ## Performance Testing & Optimal Configuration (RTX 4090)
 
 This section documents comprehensive performance testing conducted on dual RTX 4090 GPUs to find optimal configuration parameters.

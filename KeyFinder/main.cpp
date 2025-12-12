@@ -5,6 +5,7 @@
 #include <thread>
 #include <vector>
 #include <atomic>
+#include <condition_variable>
 
 #include "KeyFinder.h"
 #include "AddressUtil.h"
@@ -15,6 +16,12 @@
 #include "ConfigFile.h"
 
 #include "DeviceManager.h"
+
+// Phase 6: Bidirectional scanning direction enum
+enum class ScanDirection {
+    FORWARD,
+    BACKWARD
+};
 
 #ifdef BUILD_CUDA
 #include "CudaKeySearchDevice.h"
@@ -76,12 +83,20 @@ static std::mutex _resultMutex;
 static std::mutex _statusMutex;
 static std::mutex _checkpointMutex;
 
+// Phase 6: Bidirectional scanning support
+static std::atomic<bool> _keyFound(false);  // Signal to stop all GPUs when key is found
+static std::atomic<bool> _stopAllGPUs(false);  // Global stop signal
+
 /**
 * Callback to display the private key (thread-safe for multi-GPU)
 */
 void resultCallback(KeySearchResult info)
 {
 	std::lock_guard<std::mutex> lock(_resultMutex);
+
+	// Phase 6: Signal key found to stop all GPUs
+	_keyFound.store(true);
+	_stopAllGPUs.store(true);
 
 	if(_config.resultsFile.length() != 0) {
 		Logger::log(LogLevel::Info, "Found key for address '" + info.address + "'. Written to '" + _config.resultsFile + "'");
@@ -213,6 +228,9 @@ void usage()
     printf("-d, --device ID         Use device ID\n");
     printf("--devices IDs           Use multiple GPUs (comma-separated, e.g., 0,1,2,3)\n");
     printf("                          Automatically partitions keyspace across GPUs\n");
+    printf("--bidir, --bidirectional  Enable bidirectional (pincer) scanning mode\n");
+    printf("                          Requires EVEN number of GPUs with --devices\n");
+    printf("                          Pairs of GPUs scan each partition from both ends\n");
     printf("-b, --blocks N          N blocks\n");
     printf("-t, --threads N         N threads per block\n");
     printf("-p, --points N          N points per thread\n");
@@ -236,6 +254,11 @@ void usage()
     printf("  RTX 4090 optimal: -b 128 -t 512 -p 128 (8.4M keys/iteration)\n");
     printf("  RTX 3090 optimal: -b 128 -t 512 -p 128 (8.4M keys/iteration)\n");
     printf("  Legacy GPUs use: -b 32 -t 256 -p 32 (262K keys/iteration)\n");
+    printf("\n");
+    printf("Bidirectional Mode (Phase 6):\n");
+    printf("  --devices 0,1 --bidir         2 GPUs scan 1 partition from both ends\n");
+    printf("  --devices 0,1,2,3 --bidir     4 GPUs scan 2 partitions bidirectionally\n");
+    printf("  Statistical benefit: 2x faster average case (find key in 25%% vs 50%% of range)\n");
 }
 
 
@@ -432,21 +455,41 @@ void readCheckpointFile()
 }
 
 /**
- * Phase 5: Multi-GPU runner function
+ * Phase 5/6: Multi-GPU runner function
  * Partitions keyspace across multiple GPUs and runs them in parallel
+ * Phase 6 adds bidirectional scanning support
  */
 struct GPUWorkerContext {
     int deviceId;
     secp256k1::uint256 startKey;
     secp256k1::uint256 endKey;
     std::string checkpointFile;
+
+    // Phase 6: Bidirectional scanning support
+    ScanDirection direction = ScanDirection::FORWARD;
+    int partitionId = 0;                    // Which partition this GPU belongs to
+    std::atomic<uint64_t>* partnerProgress = nullptr;  // Partner's current progress (for meeting detection)
+    std::atomic<uint64_t>* myProgress = nullptr;       // This GPU's progress
+    secp256k1::uint256 partitionStart;      // Original partition start (for progress calculation)
+    secp256k1::uint256 partitionEnd;        // Original partition end
 };
 
 void gpuWorkerThread(GPUWorkerContext ctx)
 {
     try {
-        Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) + " starting: " +
-                    ctx.startKey.toString() + " to " + ctx.endKey.toString());
+        // Phase 6: Enhanced logging for bidirectional mode
+        std::string dirStr = (ctx.direction == ScanDirection::FORWARD) ? "FWD" : "BWD";
+        std::string dirArrow = (ctx.direction == ScanDirection::FORWARD) ? "->" : "<-";
+
+        if(ctx.direction == ScanDirection::BACKWARD) {
+            Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) + " [P" +
+                        util::format(ctx.partitionId) + "-" + dirStr + "] starting: " +
+                        ctx.startKey.toString() + " " + dirArrow + " " + ctx.endKey.toString());
+        } else {
+            Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) + " [P" +
+                        util::format(ctx.partitionId) + "-" + dirStr + "] starting: " +
+                        ctx.startKey.toString() + " " + dirArrow + " " + ctx.endKey.toString());
+        }
 
         // Get default parameters for this device
         DeviceParameters params = getDefaultParameters(_devices[ctx.deviceId]);
@@ -458,8 +501,20 @@ void gpuWorkerThread(GPUWorkerContext ctx)
         // Get device context
         KeySearchDevice *d = getDeviceContext(_devices[ctx.deviceId], blocks, threads, pointsPerThread);
 
+        // Phase 6: For backward scanning, use negative stride
+        secp256k1::uint256 stride = _config.stride;
+        secp256k1::uint256 actualStartKey = ctx.startKey;
+        secp256k1::uint256 actualEndKey = ctx.endKey;
+
+        if(ctx.direction == ScanDirection::BACKWARD) {
+            // For backward scanning, we need to negate the stride
+            // Since uint256 doesn't support negative numbers, we use modular arithmetic
+            // stride_neg = N - stride (mod N) gives us the negative stride
+            stride = secp256k1::subModN(secp256k1::uint256(0), _config.stride);
+        }
+
         // Create KeyFinder with partitioned keyspace
-        KeyFinder f(ctx.startKey, ctx.endKey, _config.compression, d, _config.stride);
+        KeyFinder f(actualStartKey, actualEndKey, _config.compression, d, stride);
 
         f.setResultCallback(resultCallback);
         f.setStatusInterval(_config.statusInterval);
@@ -473,18 +528,179 @@ void gpuWorkerThread(GPUWorkerContext ctx)
             f.setTargets(_config.targets);
         }
 
-        f.run();
+        // Phase 6: Custom run loop with meeting point detection
+        if(ctx.partnerProgress != nullptr && ctx.myProgress != nullptr) {
+            // Bidirectional mode - run with meeting point detection
+            uint64_t keysPerStep = d->keysPerStep();
+            bool running = true;
+
+            while(running && !_stopAllGPUs.load()) {
+                d->doStep();
+
+                // Update our progress
+                secp256k1::uint256 currentKey = d->getNextKey();
+                uint64_t progress = 0;
+
+                if(ctx.direction == ScanDirection::FORWARD) {
+                    // Forward: progress = currentKey - partitionStart
+                    progress = (currentKey - ctx.partitionStart).toUint64();
+                } else {
+                    // Backward: progress = partitionEnd - currentKey
+                    progress = (ctx.partitionEnd - currentKey).toUint64();
+                }
+                ctx.myProgress->store(progress);
+
+                // Check meeting point - stop if we've met or crossed our partner
+                uint64_t partnerProg = ctx.partnerProgress->load();
+                uint64_t partitionSize = (ctx.partitionEnd - ctx.partitionStart).toUint64();
+
+                if(ctx.myProgress->load() + partnerProg >= partitionSize) {
+                    Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) +
+                                " [P" + util::format(ctx.partitionId) + "-" + dirStr + "] met partner at midpoint");
+                    running = false;
+                }
+
+                // Check if we've reached our end naturally
+                if(ctx.direction == ScanDirection::FORWARD) {
+                    if(currentKey.cmp(ctx.endKey) >= 0) {
+                        running = false;
+                    }
+                } else {
+                    if(currentKey.cmp(ctx.endKey) <= 0) {
+                        running = false;
+                    }
+                }
+
+                // Get results (checks for found keys)
+                std::vector<KeySearchResult> results;
+                if(d->getResults(results) > 0) {
+                    for(auto &r : results) {
+                        resultCallback(r);
+                    }
+                }
+            }
+        } else {
+            // Standard mode (non-bidirectional)
+            f.run();
+        }
 
         delete d;
 
-        Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) + " completed");
+        Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) +
+                    " [P" + util::format(ctx.partitionId) + "-" + dirStr + "] completed");
 
     } catch(KeySearchException ex) {
         Logger::log(LogLevel::Error, "GPU " + util::format(ctx.deviceId) + " error: " + ex.msg);
     }
 }
 
-int runMultiGPU(const std::vector<int> &deviceIds)
+/**
+ * Phase 6: Bidirectional (pincer) multi-GPU scanning
+ * Pairs GPUs to scan each partition from both ends simultaneously
+ */
+int runBidirectionalGPU(const std::vector<int> &deviceIds)
+{
+    size_t numGPUs = deviceIds.size();
+    size_t numPartitions = numGPUs / 2;
+
+    Logger::log(LogLevel::Info, "Bidirectional mode: " + util::format((int)numGPUs) +
+                " GPUs, " + util::format((int)numPartitions) + " partitions");
+    Logger::log(LogLevel::Info, "Compression: " + getCompressionString(_config.compression));
+    Logger::log(LogLevel::Info, "Starting at: " + _config.nextKey.toString());
+    Logger::log(LogLevel::Info, "Ending at:   " + _config.endKey.toString());
+    Logger::log(LogLevel::Info, "Counting by: " + _config.stride.toString());
+
+    _lastUpdate = util::getSystemTime();
+    _startTime = util::getSystemTime();
+
+    // Reset global stop signals
+    _keyFound.store(false);
+    _stopAllGPUs.store(false);
+
+    // Calculate total keyspace
+    secp256k1::uint256 totalKeys = _config.endKey - _config.nextKey;
+
+    // Allocate progress trackers for each partition (2 per partition: forward and backward)
+    std::vector<std::atomic<uint64_t>> progressTrackers(numGPUs);
+    for(auto &p : progressTrackers) {
+        p.store(0);
+    }
+
+    std::vector<std::thread> threads;
+    std::vector<GPUWorkerContext> contexts;
+    contexts.resize(numGPUs);
+
+    // Create GPU contexts with bidirectional pairing
+    for(size_t p = 0; p < numPartitions; p++) {
+        // Calculate partition boundaries
+        secp256k1::uint256 partitionStart = _config.nextKey + (totalKeys * p).div((uint32_t)numPartitions);
+        secp256k1::uint256 partitionEnd;
+
+        if(p == numPartitions - 1) {
+            partitionEnd = _config.endKey;
+        } else {
+            partitionEnd = _config.nextKey + (totalKeys * (p + 1)).div((uint32_t)numPartitions);
+        }
+
+        size_t fwdIdx = p * 2;      // Forward scanner index
+        size_t bwdIdx = p * 2 + 1;  // Backward scanner index
+
+        Logger::log(LogLevel::Info, "Partition " + util::format((int)p) + ": GPU " +
+                    util::format(deviceIds[fwdIdx]) + " (fwd) + GPU " +
+                    util::format(deviceIds[bwdIdx]) + " (bwd) -> " +
+                    partitionStart.toString() + " to " + partitionEnd.toString());
+
+        // Forward scanner: starts at partition start, ends at partition end
+        contexts[fwdIdx].deviceId = deviceIds[fwdIdx];
+        contexts[fwdIdx].startKey = partitionStart;
+        contexts[fwdIdx].endKey = partitionEnd;
+        contexts[fwdIdx].direction = ScanDirection::FORWARD;
+        contexts[fwdIdx].partitionId = (int)p;
+        contexts[fwdIdx].partitionStart = partitionStart;
+        contexts[fwdIdx].partitionEnd = partitionEnd;
+        contexts[fwdIdx].myProgress = &progressTrackers[fwdIdx];
+        contexts[fwdIdx].partnerProgress = &progressTrackers[bwdIdx];
+
+        // Backward scanner: starts at partition end, ends at partition start
+        contexts[bwdIdx].deviceId = deviceIds[bwdIdx];
+        contexts[bwdIdx].startKey = partitionEnd;  // Backward starts at end
+        contexts[bwdIdx].endKey = partitionStart;  // Backward ends at start
+        contexts[bwdIdx].direction = ScanDirection::BACKWARD;
+        contexts[bwdIdx].partitionId = (int)p;
+        contexts[bwdIdx].partitionStart = partitionStart;
+        contexts[bwdIdx].partitionEnd = partitionEnd;
+        contexts[bwdIdx].myProgress = &progressTrackers[bwdIdx];
+        contexts[bwdIdx].partnerProgress = &progressTrackers[fwdIdx];
+
+        // Per-partition checkpoint files
+        if(!_config.checkpointFile.empty()) {
+            contexts[fwdIdx].checkpointFile = _config.checkpointFile + ".p" + util::format((int)p) + ".fwd";
+            contexts[bwdIdx].checkpointFile = _config.checkpointFile + ".p" + util::format((int)p) + ".bwd";
+        }
+    }
+
+    // Launch GPU worker threads
+    for(size_t i = 0; i < contexts.size(); i++) {
+        threads.emplace_back(gpuWorkerThread, contexts[i]);
+    }
+
+    // Wait for all threads to complete
+    for(auto &t : threads) {
+        if(t.joinable()) {
+            t.join();
+        }
+    }
+
+    if(_keyFound.load()) {
+        Logger::log(LogLevel::Info, "Key found! All GPUs stopped.");
+    } else {
+        Logger::log(LogLevel::Info, "All partitions fully scanned.");
+    }
+
+    return 0;
+}
+
+int runMultiGPU(const std::vector<int> &deviceIds, bool bidirectional = false)
 {
     if(deviceIds.empty()) {
         Logger::log(LogLevel::Error, "No devices specified for multi-GPU mode");
@@ -493,12 +709,28 @@ int runMultiGPU(const std::vector<int> &deviceIds)
 
     // Validate all device IDs
     for(int devId : deviceIds) {
-        if(devId < 0 || devId >= _devices.size()) {
+        if(devId < 0 || devId >= (int)_devices.size()) {
             Logger::log(LogLevel::Error, "Device " + util::format(devId) + " does not exist");
             return 1;
         }
     }
 
+    // Phase 6: Bidirectional mode validation
+    if(bidirectional) {
+        if(deviceIds.size() % 2 != 0) {
+            Logger::log(LogLevel::Error, "Bidirectional mode requires an EVEN number of GPUs");
+            Logger::log(LogLevel::Error, "You specified " + util::format((int)deviceIds.size()) + " GPUs");
+            Logger::log(LogLevel::Error, "Example: --devices 0,1,2,3 --bidir (4 GPUs = 2 partitions)");
+            return 1;
+        }
+        if(deviceIds.size() < 2) {
+            Logger::log(LogLevel::Error, "Bidirectional mode requires at least 2 GPUs");
+            return 1;
+        }
+        return runBidirectionalGPU(deviceIds);
+    }
+
+    // Standard multi-GPU mode (Phase 5)
     Logger::log(LogLevel::Info, "Multi-GPU mode: Using " + util::format((int)deviceIds.size()) + " GPUs");
     Logger::log(LogLevel::Info, "Compression: " + getCompressionString(_config.compression));
     Logger::log(LogLevel::Info, "Starting at: " + _config.nextKey.toString());
@@ -530,6 +762,10 @@ int runMultiGPU(const std::vector<int> &deviceIds)
             secp256k1::uint256 endOffset = (totalKeys * (i + 1)).div(numGPUs);
             ctx.endKey = _config.nextKey + endOffset;
         }
+
+        ctx.partitionId = (int)i;
+        ctx.partitionStart = ctx.startKey;
+        ctx.partitionEnd = ctx.endKey;
 
         // Per-GPU checkpoint files
         if(!_config.checkpointFile.empty()) {
@@ -659,6 +895,7 @@ int main(int argc, char **argv)
     bool optBlocks = false;
     bool optPoints = false;
     bool optMultiGPU = false;  // Phase 5: Multi-GPU flag
+    bool optBidirectional = false;  // Phase 6: Bidirectional scanning flag
 
     uint32_t shareIdx = 0;
     uint32_t numShares = 0;
@@ -699,6 +936,8 @@ int main(int argc, char **argv)
 	parser.add("-p", "--points", true);
 	parser.add("-d", "--device", true);
 	parser.add("", "--devices", true);  // Phase 5: Multi-GPU support
+	parser.add("", "--bidir", false);   // Phase 6: Bidirectional scanning (short form)
+	parser.add("", "--bidirectional", false);  // Phase 6: Bidirectional scanning (long form)
 	parser.add("-c", "--compressed", false);
 	parser.add("-u", "--uncompressed", false);
     parser.add("", "--compression", true);
@@ -749,6 +988,9 @@ int main(int argc, char **argv)
 				if(!devicesStr.empty()) {
 					multiGPUDevices.push_back(util::parseUInt32(devicesStr));
 				}
+			} else if(optArg.equals("", "--bidir") || optArg.equals("", "--bidirectional")) {
+				// Phase 6: Enable bidirectional scanning
+				optBidirectional = true;
 			} else if(optArg.equals("-c", "--compressed")) {
 				optCompressed = true;
             } else if(optArg.equals("-u", "--uncompressed")) {
@@ -882,10 +1124,14 @@ int main(int argc, char **argv)
         readCheckpointFile();
     }
 
-    // Phase 5: Call appropriate runner based on multi-GPU flag
+    // Phase 5/6: Call appropriate runner based on multi-GPU and bidirectional flags
     if(optMultiGPU) {
-        return runMultiGPU(multiGPUDevices);
+        return runMultiGPU(multiGPUDevices, optBidirectional);
     } else {
+        if(optBidirectional) {
+            Logger::log(LogLevel::Warning, "--bidir requires --devices flag with multiple GPUs");
+            Logger::log(LogLevel::Warning, "Example: --devices 0,1 --bidir");
+        }
         return run();
     }
 }
