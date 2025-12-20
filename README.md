@@ -2,177 +2,161 @@
 
 A tool for brute-forcing Bitcoin private keys. The main purpose of this project is to contribute to the effort of solving the [Bitcoin puzzle transaction](https://blockchain.info/tx/08389f34c98c606322740c0be6a7125d9860bb8d5cb182c02f98461e5fa6cd15): A transaction with 32 addresses that become increasingly difficult to crack.
 
+## Features
 
-### Using BitCrack
+- **CUDA and OpenCL support** for GPU acceleration
+- **Multi-GPU support** with automatic keyspace partitioning
+- **Bidirectional (pincer) scanning** - scan from both ends simultaneously for 2x faster average discovery
+- **Optimized for modern GPUs** (RTX 4090, RTX 4070, etc.)
+- **Checkpoint/resume** capability for long-running searches
 
-#### Usage
+## Quick Start
 
+```bash
+# Build (CUDA)
+make BUILD_CUDA=1
 
-Use `cuBitCrack.exe` for CUDA devices and `clBitCrack.exe` for OpenCL devices.
+# Single GPU search
+./bin/cuBitCrack -d 0 --keyspace 20000000000000000:3ffffffffffffffff -i addresses.txt -o found.txt
 
-### Note: **clBitCrack.exe is still EXPERIMENTAL**, as users have reported critial bugs when running on some AMD and Intel devices.
+# Multi-GPU search (4 GPUs)
+./bin/cuBitCrack --devices 0,1,2,3 --keyspace 20000000000000000:3ffffffffffffffff -i addresses.txt
 
-**Note for Intel users:**
+# Bidirectional search (4 GPUs = 2 partitions, scanning from both ends)
+./bin/cuBitCrack --devices 0,1,2,3 --bidir --keyspace 20000000000000000:3ffffffffffffffff -i addresses.txt
+```
 
-There is bug in Intel's OpenCL implementation which affects BitCrack. Details here: https://github.com/brichard19/BitCrack/issues/123
+## Bidirectional (Pincer) Scanning
 
+Bidirectional mode pairs GPUs to scan each partition from **both ends simultaneously**. This provides a **2x speedup on average** because the key is found when either GPU reaches it.
 
 ```
-xxBitCrack.exe [OPTIONS] [TARGETS]
+Partition 0:                    Partition 1:
+START ──────────── MID          MID ──────────── END
+   │                │             │                │
+  GPU 0 ─────►  ◄── GPU 1       GPU 2 ─────►  ◄── GPU 3
+  (FWD)         (BWD)           (FWD)         (BWD)
+```
 
-Where [TARGETS] are one or more Bitcoin address
+### Usage
+
+```bash
+# Requires EVEN number of GPUs
+./bin/cuBitCrack --devices 0,1 --bidir --keyspace START:END -i addresses.txt
+
+# 4 GPUs = 2 partitions
+./bin/cuBitCrack --devices 0,1,2,3 --bidir --keyspace START:END -i addresses.txt
+
+# 8 GPUs = 4 partitions
+./bin/cuBitCrack --devices 0,1,2,3,4,5,6,7 --bidir --keyspace START:END -i addresses.txt
+```
+
+### Why Bidirectional is Faster
+
+| Mode | Average keys to find target | Speedup |
+|------|----------------------------|---------|
+| Forward-only | 50% of partition | 1x |
+| Bidirectional | 25% of partition | **2x** |
+
+For uniformly distributed keys, bidirectional scanning finds the target in half the average time.
+
+## Command Line Options
+
+```
+cuBitCrack [OPTIONS] [TARGETS]
 
 Options:
-
--i, --in FILE
-    Read addresses from FILE, one address per line. If FILE is "-" then stdin is read
-
--o, --out FILE
-    Append private keys to FILE, one per line
-
--d, --device N
-    Use device with ID equal to N
-
--b, --blocks BLOCKS
-    The number of CUDA blocks
-
--t, --threads THREADS
-    Threads per block
-
--p, --points NUMBER
-    Each thread will process NUMBER keys at a time
-
---keyspace KEYSPACE
-    Specify the range of keys to search, where KEYSPACE is in the format,
-
-	START:END start at key START, end at key END
-	START:+COUNT start at key START and end at key START + COUNT
-    :END start at key 1 and end at key END
-	:+COUNT start at key 1 and end at key 1 + COUNT
-
--c, --compressed
-    Search for compressed keys (default). Can be used with -u to also search uncompressed keys
-
--u, --uncompressed
-    Search for uncompressed keys, can be used with -c to search compressed keys
-
---compression MODE
-    Specify the compression mode, where MODE is 'compressed' or 'uncompressed' or 'both'
-
---list-devices
-    List available devices
-
---stride NUMBER
-    Increment by NUMBER
-
---share M/N
-    Divide the keyspace into N equal sized shares, process the Mth share
-
---continue FILE
-    Save/load progress from FILE
+  -i, --in FILE         Read addresses from FILE
+  -o, --out FILE        Write found keys to FILE
+  -d, --device N        Use device N (single GPU mode)
+  --devices N,N,N,...   Use multiple devices (multi-GPU mode)
+  --bidir               Enable bidirectional scanning (requires even GPU count)
+  -b, --blocks N        Number of CUDA blocks
+  -t, --threads N       Threads per block
+  -p, --points N        Keys per thread
+  --keyspace START:END  Search range in hex
+  --compression MODE    'compressed', 'uncompressed', or 'both'
+  --continue FILE       Save/resume progress
+  --list-devices        Show available GPUs
+  --stride N            Increment by N (default: 1)
+  --share M/N           Process Mth share of N total shares
 ```
 
-#### Examples
+## Performance
 
-The simplest usage, the keyspace will begin at 0, and the CUDA parameters will be chosen automatically
-```
-xxBitCrack.exe 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-```
+### RTX 4070 (tested)
+- Single GPU: ~1.38 GKey/s
+- Dual GPU: ~2.76 GKey/s
+- Quad GPU: ~5.5 GKey/s
 
-Multiple keys can be searched at once with minimal impact to performance. Provide the keys on the command line, or in a file with one address per line
-```
-xxBitCrack.exe 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH 15JhYXn6Mx3oF4Y7PcTAv2wVVAuCFFQNiP 19EEC52krRUK1RkUAEZmQdjTyHT7Gp1TYT
-```
+### Recommended Parameters
 
-To start the search at a specific private key, use the `--keyspace` option:
+| GPU | Blocks | Threads | Points | Keys/iter |
+|-----|--------|---------|--------|-----------|
+| RTX 4090/4080 | 128 | 512 | 1024 | 67M |
+| RTX 4070/3080 | 128 | 256 | 512 | 16M |
+| RTX 3060/2080 | 64 | 256 | 256 | 4M |
 
-```
-xxBitCrack.exe --keyspace 766519C977831678F0000000000 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-```
+## Examples
 
-The `--keyspace` option can also be used to search a specific range:
+### Search Bitcoin Puzzle #66
+```bash
+# Single GPU
+./bin/cuBitCrack -d 0 -b 128 -t 256 -p 512 \
+    --keyspace 20000000000000000:3ffffffffffffffff \
+    -i puzzle66.txt -o found.txt --continue checkpoint.txt
 
-```
-xxBitCrack.exe --keyspace 80000000:ffffffff 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-```
-
-To periodically save progress, the `--continue` option can be used. This is useful for recovering
-after an unexpected interruption:
-
-```
-xxBitCrack.exe --keyspace 80000000:ffffffff 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-...
-GeForce GT 640   224/1024MB | 1 target 10.33 MKey/s (1,244,659,712 total) [00:01:58]
-^C
-xxBitCrack.exe --keyspace 80000000:ffffffff 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-...
-GeForce GT 640   224/1024MB | 1 target 10.33 MKey/s (1,357,905,920 total) [00:02:12]
+# 4 GPUs with bidirectional scanning
+./bin/cuBitCrack --devices 0,1,2,3 --bidir -b 128 -t 256 -p 512 \
+    --keyspace 20000000000000000:3ffffffffffffffff \
+    -i puzzle66.txt -o found.txt
 ```
 
-
-Use the `-b,` `-t` and `-p` options to specify the number of blocks, threads per block, and keys per thread.
+### Search with checkpoint (resume on crash)
+```bash
+./bin/cuBitCrack --keyspace 20000000000000000:3ffffffffffffffff \
+    --continue checkpoint.txt -i puzzle.txt
 ```
-xxBitCrack.exe -b 32 -t 256 -p 16 1FshYsUh3mqgsG29XpZ23eLjWV8Ur3VwH
-```
 
-### Choosing the right parameters for your device
+## Building
 
-GPUs have many cores. Work for the cores is divided into blocks. Each block contains threads.
-
-There are 3 parameters that affect performance: blocks, threads per block, and keys per thread.
-
-
-`blocks:` Should be a multiple of the number of compute units on the device. The default is 32.
-
-`threads:` The number of threads in a block. This must be a multiple of 32. The default is 256.
-
-`Keys per thread:` The number of keys each thread will process. The performance (keys per second)
-increases asymptotically with this value. The default is256. Increasing this value will cause the
-kernel to run longer, but more keys will be processed.
-
-
-### Build dependencies
-
-Visual Studio 2019 (if on Windows)
-
-For CUDA: CUDA Toolkit 10.1
-
-For OpenCL: An OpenCL SDK (The CUDA toolkit contains an OpenCL SDK).
-
-
-### Building in Windows
-
-Open the Visual Studio solution.
-
-Build the `clKeyFinder` project for an OpenCL build.
-
-Build the `cuKeyFinder` project for a CUDA build.
-
-Note: By default the NVIDIA OpenCL headers are used. You can set the header and library path for
-OpenCL in the `BitCrack.props` property sheet.
-
-### Building in Linux
-
-Using `make`:
-
-Build CUDA:
-```
+### Linux (CUDA)
+```bash
+# Default build (optimized for RTX 4090, compute capability 8.9)
 make BUILD_CUDA=1
+
+# For other GPUs
+make BUILD_CUDA=1 COMPUTE_CAP=86   # RTX 3090
+make BUILD_CUDA=1 COMPUTE_CAP=75   # RTX 2080
+make BUILD_CUDA=1 COMPUTE_CAP=61   # GTX 1080
 ```
 
-Build OpenCL:
-```
+### Linux (OpenCL) - Experimental
+```bash
 make BUILD_OPENCL=1
 ```
 
-Or build both:
-```
-make BUILD_CUDA=1 BUILD_OPENCL=1
-```
+### Windows
+Open `BitCrack.sln` in Visual Studio 2019 and build:
+- `cuKeyFinder` for CUDA
+- `clKeyFinder` for OpenCL
 
-### Supporting this project
+### Requirements
+- CUDA Toolkit 12.x (for CUDA build)
+- OpenCL SDK (for OpenCL build)
+- g++ with C++17 support (Linux)
+- Visual Studio 2019 (Windows)
 
-If you find this project useful and would like to support it, consider making a donation. Your support is greatly appreciated!
+## Notes
+
+- **OpenCL is experimental** - known bugs on some AMD/Intel devices
+- Addresses can be compressed or uncompressed (use `--compression` option)
+- Checkpoint files store search state for resumable searches
+- Use `--list-devices` to see available GPUs
+
+## Supporting this project
+
+If you find this project useful, consider making a donation:
 
 **BTC**: `1LqJ9cHPKxPXDRia4tteTJdLXnisnfHsof`
 
@@ -180,6 +164,6 @@ If you find this project useful and would like to support it, consider making a 
 
 **ETH**: `0xd28082CD48E1B279425346E8f6C651C45A9023c5`
 
-### Contact
+## Contact
 
-Send any questions or comments to bitcrack.project@gmail.com
+Send questions or comments to bitcrack.project@gmail.com

@@ -6,6 +6,8 @@
 #include <vector>
 #include <atomic>
 #include <condition_variable>
+#include <memory>
+#include <chrono>
 
 #include "KeyFinder.h"
 #include "AddressUtil.h"
@@ -275,50 +277,23 @@ DeviceParameters getDefaultParameters(const DeviceManager::DeviceInfo &device)
 {
 	DeviceParameters p;
 
-	// Modern GPU defaults optimized for Ada Lovelace (RTX 4090) and Ampere (RTX 3090)
-	// These values are tuned for:
-	// - High occupancy (utilizing all 16K+ CUDA cores)
-	// - Memory coalescing
-	// - Warp efficiency
-
-	// Check compute units to determine GPU tier
+	// Auto-tune based on GPU tier
 	if(device.computeUnits >= 100) {
-		// High-end GPUs (RTX 4090: 128 SMs, RTX 3090: 82 SMs)
-		p.blocks = 128;           // Match or slightly exceed SM count
-		p.threads = 512;          // 2x default, good for modern GPUs
-		p.pointsPerThread = 128;  // 4x increase for better throughput
-
-		Logger::log(LogLevel::Info, "Auto-tuned for high-end GPU (" +
-		           util::format(device.computeUnits) + " SMs): blocks=" +
-		           util::format(p.blocks) + ", threads=" + util::format(p.threads) +
-		           ", points=" + util::format(p.pointsPerThread));
+		// High-end GPUs (RTX 4090/3090)
+		p.blocks = 128;
+		p.threads = 512;
+		p.pointsPerThread = 128;
 	} else if(device.computeUnits >= 40) {
-		// Mid-range GPUs (RTX 2080 Ti: 68 SMs, RTX 2070: 40 SMs)
+		// Mid-range GPUs
 		p.blocks = 64;
 		p.threads = 256;
 		p.pointsPerThread = 64;
-
-		Logger::log(LogLevel::Info, "Auto-tuned for mid-range GPU (" +
-		           util::format(device.computeUnits) + " SMs): blocks=" +
-		           util::format(p.blocks) + ", threads=" + util::format(p.threads) +
-		           ", points=" + util::format(p.pointsPerThread));
 	} else {
-		// Legacy/entry-level GPUs
+		// Legacy GPUs
 		p.blocks = 32;
 		p.threads = 256;
 		p.pointsPerThread = 32;
-
-		Logger::log(LogLevel::Info, "Using legacy parameters for GPU (" +
-		           util::format(device.computeUnits) + " SMs): blocks=" +
-		           util::format(p.blocks) + ", threads=" + util::format(p.threads) +
-		           ", points=" + util::format(p.pointsPerThread));
 	}
-
-	uint64_t totalThreads = (uint64_t)p.blocks * p.threads;
-	uint64_t keysPerIteration = totalThreads * p.pointsPerThread;
-
-	Logger::log(LogLevel::Info, "Total concurrent threads: " + util::formatThousands(totalThreads));
-	Logger::log(LogLevel::Info, "Keys per iteration: " + util::formatThousands(keysPerIteration));
 
 	return p;
 }
@@ -459,6 +434,15 @@ void readCheckpointFile()
  * Partitions keyspace across multiple GPUs and runs them in parallel
  * Phase 6 adds bidirectional scanning support
  */
+// Phase 6: Shared state for bidirectional scanning (per partition)
+struct PartitionSharedState {
+    std::mutex mutex;
+    secp256k1::uint256 forwardKey;    // Current position of forward GPU
+    secp256k1::uint256 backwardKey;   // Current position of backward GPU
+    bool forwardDone = false;
+    bool backwardDone = false;
+};
+
 struct GPUWorkerContext {
     int deviceId;
     secp256k1::uint256 startKey;
@@ -468,9 +452,8 @@ struct GPUWorkerContext {
     // Phase 6: Bidirectional scanning support
     ScanDirection direction = ScanDirection::FORWARD;
     int partitionId = 0;                    // Which partition this GPU belongs to
-    std::atomic<uint64_t>* partnerProgress = nullptr;  // Partner's current progress (for meeting detection)
-    std::atomic<uint64_t>* myProgress = nullptr;       // This GPU's progress
-    secp256k1::uint256 partitionStart;      // Original partition start (for progress calculation)
+    PartitionSharedState* sharedState = nullptr;  // Shared state with partner GPU
+    secp256k1::uint256 partitionStart;      // Original partition start
     secp256k1::uint256 partitionEnd;        // Original partition end
 };
 
@@ -529,44 +512,86 @@ void gpuWorkerThread(GPUWorkerContext ctx)
         }
 
         // Phase 6: Custom run loop with meeting point detection
-        if(ctx.partnerProgress != nullptr && ctx.myProgress != nullptr) {
+        if(ctx.sharedState != nullptr) {
             // Bidirectional mode - run with meeting point detection
-            uint64_t keysPerStep = d->keysPerStep();
             bool running = true;
+            uint64_t iterCount = 0;
+
+            // Initialize shared state with starting positions
+            {
+                std::lock_guard<std::mutex> lock(ctx.sharedState->mutex);
+                if(ctx.direction == ScanDirection::FORWARD) {
+                    ctx.sharedState->forwardKey = ctx.partitionStart;
+                } else {
+                    ctx.sharedState->backwardKey = ctx.partitionEnd;
+                }
+            }
+
+            uint64_t keysPerIter = d->keysPerStep();
+            auto lastStatus = std::chrono::steady_clock::now();
 
             while(running && !_stopAllGPUs.load()) {
                 d->doStep();
+                iterCount++;
 
-                // Update our progress
+                // Get current key position
                 secp256k1::uint256 currentKey = d->getNextKey();
-                uint64_t progress = 0;
 
-                if(ctx.direction == ScanDirection::FORWARD) {
-                    // Forward: progress = currentKey - partitionStart
-                    progress = (currentKey - ctx.partitionStart).toUint64();
-                } else {
-                    // Backward: progress = partitionEnd - currentKey
-                    progress = (ctx.partitionEnd - currentKey).toUint64();
-                }
-                ctx.myProgress->store(progress);
-
-                // Check meeting point - stop if we've met or crossed our partner
-                uint64_t partnerProg = ctx.partnerProgress->load();
-                uint64_t partitionSize = (ctx.partitionEnd - ctx.partitionStart).toUint64();
-
-                if(ctx.myProgress->load() + partnerProg >= partitionSize) {
-                    Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) +
-                                " [P" + util::format(ctx.partitionId) + "-" + dirStr + "] met partner at midpoint");
-                    running = false;
+                // Periodic status output (every 2 seconds)
+                auto now = std::chrono::steady_clock::now();
+                if(std::chrono::duration_cast<std::chrono::seconds>(now - lastStatus).count() >= 2) {
+                    uint64_t totalKeys = iterCount * keysPerIter;
+                    double rate = (double)totalKeys / std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatus).count() * 1000.0;
+                    std::lock_guard<std::mutex> lock(_statusMutex);
+                    Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) + " [" + dirStr + "] " +
+                                util::formatThousands(totalKeys) + " keys @ " +
+                                util::format("%.2f", rate / 1e6) + " MKey/s | pos: " + currentKey.toString().substr(50));
+                    lastStatus = now;
+                    iterCount = 0;  // Reset for rate calculation
                 }
 
-                // Check if we've reached our end naturally
-                if(ctx.direction == ScanDirection::FORWARD) {
-                    if(currentKey.cmp(ctx.endKey) >= 0) {
-                        running = false;
+                // Update shared state and check meeting point
+                {
+                    std::lock_guard<std::mutex> lock(ctx.sharedState->mutex);
+
+                    if(ctx.direction == ScanDirection::FORWARD) {
+                        ctx.sharedState->forwardKey = currentKey;
+
+                        // Forward GPU: stop if we've reached or passed the backward GPU's position
+                        // or if we've reached our partition end
+                        if(currentKey.cmp(ctx.sharedState->backwardKey) >= 0) {
+                            Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) +
+                                        " [P" + util::format(ctx.partitionId) + "-" + dirStr +
+                                        "] met partner (fwd=" + currentKey.toString() +
+                                        ", bwd=" + ctx.sharedState->backwardKey.toString() + ")");
+                            ctx.sharedState->forwardDone = true;
+                            running = false;
+                        } else if(currentKey.cmp(ctx.partitionEnd) >= 0) {
+                            ctx.sharedState->forwardDone = true;
+                            running = false;
+                        }
+                    } else {
+                        ctx.sharedState->backwardKey = currentKey;
+
+                        // Backward GPU: stop if we've reached or passed the forward GPU's position
+                        // or if we've reached our partition start
+                        if(currentKey.cmp(ctx.sharedState->forwardKey) <= 0) {
+                            Logger::log(LogLevel::Info, "GPU " + util::format(ctx.deviceId) +
+                                        " [P" + util::format(ctx.partitionId) + "-" + dirStr +
+                                        "] met partner (fwd=" + ctx.sharedState->forwardKey.toString() +
+                                        ", bwd=" + currentKey.toString() + ")");
+                            ctx.sharedState->backwardDone = true;
+                            running = false;
+                        } else if(currentKey.cmp(ctx.partitionStart) <= 0) {
+                            ctx.sharedState->backwardDone = true;
+                            running = false;
+                        }
                     }
-                } else {
-                    if(currentKey.cmp(ctx.endKey) <= 0) {
+
+                    // Also stop if partner is done
+                    if(ctx.direction == ScanDirection::FORWARD && ctx.sharedState->backwardDone) {
+                        running = false;
+                    } else if(ctx.direction == ScanDirection::BACKWARD && ctx.sharedState->forwardDone) {
                         running = false;
                     }
                 }
@@ -575,6 +600,8 @@ void gpuWorkerThread(GPUWorkerContext ctx)
                 std::vector<KeySearchResult> results;
                 if(d->getResults(results) > 0) {
                     for(auto &r : results) {
+                        // Compute address from public key (not included in device results)
+                        r.address = Address::fromPublicKey(r.publicKey, r.compressed);
                         resultCallback(r);
                     }
                 }
@@ -620,10 +647,10 @@ int runBidirectionalGPU(const std::vector<int> &deviceIds)
     // Calculate total keyspace
     secp256k1::uint256 totalKeys = _config.endKey - _config.nextKey;
 
-    // Allocate progress trackers for each partition (2 per partition: forward and backward)
-    std::vector<std::atomic<uint64_t>> progressTrackers(numGPUs);
-    for(auto &p : progressTrackers) {
-        p.store(0);
+    // Allocate shared state for each partition (one per partition, shared by fwd/bwd pair)
+    std::vector<std::unique_ptr<PartitionSharedState>> sharedStates(numPartitions);
+    for(size_t i = 0; i < numPartitions; i++) {
+        sharedStates[i] = std::make_unique<PartitionSharedState>();
     }
 
     std::vector<std::thread> threads;
@@ -642,6 +669,10 @@ int runBidirectionalGPU(const std::vector<int> &deviceIds)
             partitionEnd = _config.nextKey + (totalKeys * (p + 1)).div((uint32_t)numPartitions);
         }
 
+        // Initialize shared state with partition boundaries
+        sharedStates[p]->forwardKey = partitionStart;
+        sharedStates[p]->backwardKey = partitionEnd;
+
         size_t fwdIdx = p * 2;      // Forward scanner index
         size_t bwdIdx = p * 2 + 1;  // Backward scanner index
 
@@ -658,8 +689,7 @@ int runBidirectionalGPU(const std::vector<int> &deviceIds)
         contexts[fwdIdx].partitionId = (int)p;
         contexts[fwdIdx].partitionStart = partitionStart;
         contexts[fwdIdx].partitionEnd = partitionEnd;
-        contexts[fwdIdx].myProgress = &progressTrackers[fwdIdx];
-        contexts[fwdIdx].partnerProgress = &progressTrackers[bwdIdx];
+        contexts[fwdIdx].sharedState = sharedStates[p].get();
 
         // Backward scanner: starts at partition end, ends at partition start
         contexts[bwdIdx].deviceId = deviceIds[bwdIdx];
@@ -669,8 +699,7 @@ int runBidirectionalGPU(const std::vector<int> &deviceIds)
         contexts[bwdIdx].partitionId = (int)p;
         contexts[bwdIdx].partitionStart = partitionStart;
         contexts[bwdIdx].partitionEnd = partitionEnd;
-        contexts[bwdIdx].myProgress = &progressTrackers[bwdIdx];
-        contexts[bwdIdx].partnerProgress = &progressTrackers[fwdIdx];
+        contexts[bwdIdx].sharedState = sharedStates[p].get();
 
         // Per-partition checkpoint files
         if(!_config.checkpointFile.empty()) {

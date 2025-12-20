@@ -202,8 +202,10 @@ void CLKeySearchDevice::init(const secp256k1::uint256 &start, int compression, c
         generateStartingPoints();
 
         // Set the incrementor
+        // Use modular multiplication to correctly handle negative strides (large strides near N)
         secp256k1::ecpoint g = secp256k1::G();
-        secp256k1::ecpoint p = secp256k1::multiplyPoint(secp256k1::uint256((uint64_t)_points ) * _stride, g);
+        secp256k1::uint256 increment = secp256k1::multiplyModN(secp256k1::uint256((uint64_t)_points), _stride);
+        secp256k1::ecpoint p = secp256k1::multiplyPoint(increment, g);
 
         setIncrementor(p);
     } catch(cl::CLException ex) {
@@ -404,7 +406,9 @@ void CLKeySearchDevice::getResultsInternal()
             KeySearchResult minerResult;
 
             // Calculate the private key based on the number of iterations and the current thread
-            secp256k1::uint256 offset = secp256k1::uint256((uint64_t)_points * _iterations) + secp256k1::uint256(ptr[i].idx) * _stride;
+            // Use modular arithmetic to handle negative strides (backward scanning)
+            secp256k1::uint256 offset = secp256k1::uint256((uint64_t)_points * _iterations) + secp256k1::uint256(ptr[i].idx);
+            offset = secp256k1::multiplyModN(offset, _stride);
             secp256k1::uint256 privateKey = secp256k1::addModN(_start, offset);
 
             minerResult.privateKey = privateKey;
@@ -536,13 +540,14 @@ void CLKeySearchDevice::generateStartingPoints()
 
     Logger::log(LogLevel::Info, "Generating " + util::formatThousands(totalPoints) + " starting points (" + util::format("%.1f", (double)totalMemory / (double)(1024 * 1024)) + "MB)");
 
-    // Generate key pairs for k, k+1, k+2 ... k + <total points in parallel - 1>
+    // Generate key pairs for k, k+stride, k+2*stride ... k + <total points in parallel - 1>*stride
+    // Use modular arithmetic (addModN) to properly handle large strides including negative strides
     secp256k1::uint256 privKey = _start;
 
     exponents.push_back(privKey);
 
     for(uint64_t i = 1; i < totalPoints; i++) {
-        privKey = privKey.add(_stride);
+        privKey = secp256k1::addModN(privKey, _stride);
         exponents.push_back(privKey);
     }
 
@@ -577,5 +582,8 @@ secp256k1::uint256 CLKeySearchDevice::getNextKey()
 {
     uint64_t totalPoints = (uint64_t)_points * _threads * _blocks;
 
-    return _start + secp256k1::uint256(totalPoints) * _iterations * _stride;
+    // Use modular arithmetic to properly handle negative strides
+    secp256k1::uint256 offset = secp256k1::uint256(totalPoints) * _iterations;
+    offset = secp256k1::multiplyModN(offset, _stride);
+    return secp256k1::addModN(_start, offset);
 }

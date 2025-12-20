@@ -96,8 +96,10 @@ void CudaKeySearchDevice::init(const secp256k1::uint256 &start, int compression,
     cudaCall(allocateChainBuf(_threads * _blocks * _pointsPerThread));
 
     // Set the incrementor
+    // Use modular multiplication to correctly handle negative strides (large strides near N)
     secp256k1::ecpoint g = secp256k1::G();
-    secp256k1::ecpoint p = secp256k1::multiplyPoint(secp256k1::uint256((uint64_t)_threads * _blocks * _pointsPerThread) * _stride, g);
+    secp256k1::uint256 increment = secp256k1::multiplyModN(secp256k1::uint256((uint64_t)_threads * _blocks * _pointsPerThread), _stride);
+    secp256k1::ecpoint p = secp256k1::multiplyPoint(increment, g);
 
     cudaCall(_resultList.init(sizeof(CudaDeviceResult), 16));
 
@@ -112,32 +114,25 @@ void CudaKeySearchDevice::generateStartingPoints()
 
     std::vector<secp256k1::uint256> exponents;
 
-    Logger::log(LogLevel::Info, "Generating " + util::formatThousands(totalPoints) + " starting points (" + util::format("%.1f", (double)totalMemory / (double)(1024 * 1024)) + "MB)");
+    Logger::log(LogLevel::Info, "Generating " + util::formatThousands(totalPoints) + " starting points...");
 
-    // Generate key pairs for k, k+1, k+2 ... k + <total points in parallel - 1>
+    // Generate key pairs for k, k+stride, k+2*stride ... k + <total points in parallel - 1>*stride
+    // Use modular arithmetic (addModN) to properly handle large strides including negative strides
     secp256k1::uint256 privKey = _startExponent;
 
     exponents.push_back(privKey);
 
     for(uint64_t i = 1; i < totalPoints; i++) {
-        privKey = privKey.add(_stride);
+        privKey = secp256k1::addModN(privKey, _stride);
         exponents.push_back(privKey);
     }
 
     cudaCall(_deviceKeys.init(_blocks, _threads, _pointsPerThread, exponents));
 
-    // Show progress in 10% increments
-    double pct = 10.0;
+    // Generate EC points (silent)
     for(int i = 1; i <= 256; i++) {
         cudaCall(_deviceKeys.doStep());
-
-        if(((double)i / 256.0) * 100.0 >= pct) {
-            Logger::log(LogLevel::Info, util::format("%.1f%%", pct));
-            pct += 10.0;
-        }
     }
-
-    Logger::log(LogLevel::Info, "Done");
 
     _deviceKeys.clearPrivateKeys();
 }
@@ -182,14 +177,13 @@ void CudaKeySearchDevice::doStep()
     _totalKernelTime += milliseconds;
     _kernelInvocations++;
 
-    // Log performance every 100 iterations for diagnostics
-    if(_kernelInvocations % 100 == 0) {
-        double avgKernelTime = _totalKernelTime / _kernelInvocations;
-        uint64_t keysPerSecond = (uint64_t)((numKeys / avgKernelTime) * 1000.0);
-        Logger::log(LogLevel::Info, "Kernel profiling: avg " +
-                    util::format("%.2f", avgKernelTime) + " ms/iteration, ~" +
-                    util::formatThousands(keysPerSecond) + " keys/sec (kernel only)");
-    }
+    // Kernel profiling disabled for cleaner output
+    // Uncomment for debugging:
+    // if(_kernelInvocations % 10000 == 0) {
+    //     double avgKernelTime = _totalKernelTime / _kernelInvocations;
+    //     uint64_t keysPerSecond = (uint64_t)((numKeys / avgKernelTime) * 1000.0);
+    //     Logger::log(LogLevel::Info, "~" + util::formatThousands(keysPerSecond) + " keys/sec");
+    // }
 
     getResultsInternal();
 
@@ -275,7 +269,9 @@ void CudaKeySearchDevice::getResultsInternal()
         KeySearchResult minerResult;
 
         // Calculate the private key based on the number of iterations and the current thread
-        secp256k1::uint256 offset = (secp256k1::uint256((uint64_t)_blocks * _threads * _pointsPerThread * _iterations) + secp256k1::uint256(getPrivateKeyOffset(rPtr->thread, rPtr->block, rPtr->idx))) * _stride;
+        // Use modular arithmetic to handle negative strides (backward scanning)
+        secp256k1::uint256 offset = secp256k1::uint256((uint64_t)_blocks * _threads * _pointsPerThread * _iterations) + secp256k1::uint256(getPrivateKeyOffset(rPtr->thread, rPtr->block, rPtr->idx));
+        offset = secp256k1::multiplyModN(offset, _stride);
         secp256k1::uint256 privateKey = secp256k1::addModN(_startExponent, offset);
 
         minerResult.privateKey = privateKey;
@@ -339,49 +335,14 @@ void CudaKeySearchDevice::calculateAndLogOccupancy()
     cudaDeviceProp deviceProp;
     cudaCall(cudaGetDeviceProperties(&deviceProp, _device));
 
-    // Log device information
-    Logger::log(LogLevel::Info, "GPU: " + std::string(deviceProp.name));
-    Logger::log(LogLevel::Info, "Compute Capability: " +
-                util::format(deviceProp.major) + "." + util::format(deviceProp.minor));
-    Logger::log(LogLevel::Info, "Multiprocessors: " + util::format(deviceProp.multiProcessorCount));
-    Logger::log(LogLevel::Info, "CUDA Cores: ~" +
-                util::formatThousands(deviceProp.multiProcessorCount * 128)); // Approximate
-
     // Calculate thread configuration
     uint64_t totalThreads = (uint64_t)_blocks * _threads;
     uint64_t keysPerIteration = totalThreads * _pointsPerThread;
 
-    Logger::log(LogLevel::Info, "Blocks: " + util::format(_blocks));
-    Logger::log(LogLevel::Info, "Threads per block: " + util::format(_threads));
-    Logger::log(LogLevel::Info, "Points per thread: " + util::format(_pointsPerThread));
-    Logger::log(LogLevel::Info, "Total threads: " + util::formatThousands(totalThreads));
-    Logger::log(LogLevel::Info, "Keys per iteration: " + util::formatThousands(keysPerIteration));
-
-    // Calculate theoretical occupancy
-    // Note: cudaOccupancyMaxActiveBlocksPerMultiprocessor requires kernel function pointer
-    // For now, we'll calculate a simple metric
-    int maxThreadsPerSM = deviceProp.maxThreadsPerMultiProcessor;
-    int threadsPerBlock = _threads;
-    int maxBlocksPerSM = maxThreadsPerSM / threadsPerBlock;
-
-    // Estimate active threads vs maximum possible
-    int totalMaxThreads = deviceProp.multiProcessorCount * maxThreadsPerSM;
-    double occupancyPercent = (double)totalThreads / totalMaxThreads * 100.0;
-
-    Logger::log(LogLevel::Info, "Max threads per SM: " + util::format(maxThreadsPerSM));
-    Logger::log(LogLevel::Info, "Estimated occupancy: " + util::format("%.1f", occupancyPercent) + "%");
-
-    // Warn if occupancy is low
-    if(occupancyPercent < 50.0) {
-        Logger::log(LogLevel::Warning, "Low GPU occupancy detected! Consider increasing blocks/threads.");
-        Logger::log(LogLevel::Warning, "For RTX 4090, try: -b 128 -t 512 -p 128");
-    }
-
-    // Log memory configuration
-    Logger::log(LogLevel::Info, "Shared memory per block: " +
-                util::format((uint64_t)(deviceProp.sharedMemPerBlock / 1024)) + " KB");
-    Logger::log(LogLevel::Info, "L2 cache size: " +
-                util::format(deviceProp.l2CacheSize / (1024 * 1024)) + " MB");
+    // Compact single-line summary
+    Logger::log(LogLevel::Info, std::string(deviceProp.name) + " | " +
+                util::formatThousands(keysPerIteration) + " keys/iter | " +
+                util::format(_blocks) + "x" + util::format(_threads) + "x" + util::format(_pointsPerThread));
 }
 
 size_t CudaKeySearchDevice::getResults(std::vector<KeySearchResult> &resultsOut)
@@ -398,5 +359,9 @@ secp256k1::uint256 CudaKeySearchDevice::getNextKey()
 {
     uint64_t totalPoints = (uint64_t)_pointsPerThread * _threads * _blocks;
 
-    return _startExponent + secp256k1::uint256(totalPoints) * _iterations * _stride;
+    // Use modular arithmetic to properly handle negative strides
+    // offset = totalPoints * iterations * stride (mod N)
+    secp256k1::uint256 offset = secp256k1::uint256(totalPoints) * _iterations;
+    offset = secp256k1::multiplyModN(offset, _stride);
+    return secp256k1::addModN(_startExponent, offset);
 }
